@@ -1,0 +1,1304 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+	<title>Snowmelt</title>
+	<style>
+		html,
+		body {
+			margin: 0;
+			height: 100%;
+			overflow: hidden;
+			background: #000;
+			/* 長方形の外は黒 */
+		}
+
+		/* 縦16:横9の長方形（位置とサイズはJavaScriptで設定） */
+		#screen {
+			position: absolute;
+			overflow: hidden;
+			background: #000;
+		}
+
+		#board {
+			position: absolute;
+			left: 0;
+			top: 0;
+			display: block;
+			/* タッチ操作：ダブルタップでの拡大・スクロール・長押しメニューを止める */
+			touch-action: none;
+			-webkit-user-select: none;
+			user-select: none;
+			-webkit-touch-callout: none;
+			-webkit-tap-highlight-color: transparent;
+		}
+
+		.buttons {
+			display: flex;
+			gap: 3%;
+		}
+
+		.buttons button {
+			flex: 1;
+			padding: 0.5em;
+			font-size: var(--fs);
+			background: #333;
+			color: #fff;
+			border: 1px solid #888;
+			border-radius: 0.3em;
+		}
+
+		/* mキーで切り替えるパネル（長方形の中に収める） */
+		#panel {
+			position: absolute;
+			inset: 0;
+			display: none;
+			flex-direction: column;
+			gap: 3%;
+			padding: 5%;
+			box-sizing: border-box;
+			background: rgba(0, 0, 0, 0.8);
+			color: #fff;
+			font-family: sans-serif;
+			font-size: var(--fs);
+		}
+
+		#panel.show {
+			display: flex;
+		}
+
+		.box {
+			display: flex;
+			flex-direction: column;
+			min-height: 0;
+		}
+
+		#levelBox {
+			flex: 3;
+		}
+
+		#movesBox {
+			flex: 1;
+		}
+
+		.box label {
+			margin-bottom: 0.3em;
+		}
+
+		textarea {
+			flex: 1;
+			min-height: 0;
+			width: 100%;
+			box-sizing: border-box;
+			resize: none;
+			padding: 0.4em;
+			font-family: monospace;
+			/* iPhone は 16px 未満の入力欄にフォーカスすると自動で拡大するので、16px 以上にする */
+			font-size: max(16px, var(--fs));
+			line-height: 1.2;
+			background: #111;
+			color: #fff;
+			border: 1px solid #888;
+		}
+
+		#movesText {
+			word-break: break-all;
+		}
+
+		.hint {
+			font-size: 0.75em;
+			color: #aaa;
+		}
+	</style>
+</head>
+
+<body>
+	<div id="screen">
+		<canvas id="board"></canvas>
+		<div id="panel">
+			<div class="box" id="levelBox">
+				<label for="levelText">レベル（r キーでロード）</label>
+				<textarea id="levelText" spellcheck="false" autocomplete="off"></textarea>
+			</div>
+			<div class="box" id="movesBox">
+				<label for="movesText">moves</label>
+				<textarea id="movesText" readonly spellcheck="false"></textarea>
+			</div>
+			<div class="buttons">
+				<button id="loadButton" type="button">ロード</button>
+				<button id="closeButton" type="button">閉じる</button>
+			</div>
+			<div class="hint">m: パネルの表示切替 ／ Esc: 入力欄から抜ける（入力中はゲームのキーが効きません）<br>
+				タッチ操作：画面下半分の左・中・右 = 左移動・zap・右移動 ／ 上半分の左・中・右 = メニュー・アンドゥ・リセット</div>
+		</div>
+	</div>
+
+	<script>
+		"use strict";
+
+		// ===================== 設定 =====================
+
+		// 画像を置くフォルダ
+		const IMAGE_DIR = "images/";
+
+		// 背景画像（9:16 の長方形いっぱいに伸縮して表示）
+		const BACKGROUND_FILE = "background.png";
+
+		// タイル画像（文字 → ファイル名）
+		const TILE_FILES = {
+			"S": "player_right.png",      // プレイヤー（右向き）
+			"s": "player_left.png",       // プレイヤー（左向き）
+			// "*"（炎）と "F"（点火済み油壺）はアニメーション用画像を別に読み込む
+			"#": "ice_block.png",         // 氷ブロック
+			"<": "ice_link_right.png",    // 氷（右側にくっついている）
+			">": "ice_link_left.png",     // 氷（左側にくっついている）
+			"=": "ice_link_both.png",     // 氷（左右にくっついている）
+			"M": "metal_block.png",             // 金属ブロック
+			"U": "jar_unlit.png",         // 油壺（未点火）
+			"X": "wall.png",              // 壁
+			"C": "wall_cobalt.png",       // 壁（コバルト）
+			"J": "wall_jade.png",         // 壁（ヒスイ）
+			"G": "wall_gold.png",         // 壁（金）
+			"x": "wall_plain.png",        // 壁（無地）
+			"Z": "wall_lined.png",        // 壁（線入り）
+			"d": "wall_nostick_left.png", // 左側に氷がくっつかない壁
+			"b": "wall_nostick_right.png",// 右側に氷がくっつかない壁
+			"-": "wall_tiny.png",         // 小さい壁
+			"T": "wall_tiny_t.png",       // 支柱つきの小さい壁
+		};
+
+		// 氷がくっついていることを表す重ね描き画像（元コードの 2 枚目のレイヤー）
+		const LINK_FILES = {
+			// 1（左右両方）は 2 と 3 を重ねて描く
+			2: "ice_erosion_left.png",   // 左側に氷がくっついている
+			3: "ice_erosion_right.png",  // 右側に氷がくっついている
+		};
+
+		// 炎のアニメーション（images/fire/fire_1.png 〜 fire_13.png）
+		const FIRE_FRAME_COUNT = 13;
+		const FIRE_FRAME_MS = 33.3;   // 1 コマの表示時間
+
+		// 点火済み油壺の明滅（暗い画像の上に明るい画像を重ねる）
+		const JAR_LIT_DARK_FILE = "oil_jar_lit_dark.png";
+		const JAR_LIT_BRIGHT_FILE = "oil_jar_lit_bright.png";
+		const JAR_LIT_PERIOD = 2.0;   // 明滅の周期（秒）
+
+		// ドット絵をくっきり拡大する場合は true
+		const PIXEL_ART = true;
+
+		// 長方形の比率（横:縦 = 9:16）
+		const RATIO_W = 9;
+		const RATIO_H = 16;
+
+		// アニメーション：1 マス動くのにかかるフレーム数（60fps）
+		const FRAME_MS = 1000 / 60;
+		const MOVE_FRAMES = {
+			walk: 9,     // 横に 1 マス歩く
+			climb: 18,   // 1 段よじ登る（横に 1 マス・上に 1 マス）
+			fall: 6,     // 1 マス落ちる（一定の速さ）
+			slide: 5,    // 押したブロックが 1 マス滑る
+		};
+		const TURN_FRAMES = MOVE_FRAMES.walk;  // 振り向いてから次に動き出せるまで（歩く 1 マスと同じ間隔）
+
+		// 次の操作を受け付けるまでの待ち時間（60fps のフレーム数）
+		// ・プレイヤーだけが動いた（歩く・よじ登る・落ちる・振り向く）：動き終わったらすぐ
+		// ・zap した／プレイヤー以外のもの（氷・金属・炎）が動いた・消えた：
+		//   すべての動きが終わってから ACTION_WAIT_FRAMES 待つ
+		// ・zap した場合はさらに、zap した瞬間から ZAP_WAIT_FRAMES 経つまで待つ
+		const ACTION_WAIT_FRAMES = 4;
+		const ZAP_WAIT_FRAMES = 20;
+		// true にすると、ブロックを押した後は押し直すまで連続移動しない
+		const STOP_AFTER_PUSH = false;
+		const CLIMB_RISE_FRAMES = 8;  // よじ登るとき、上に上がりきるまでのフレーム数
+		const WALK_HOP = 0.1;         // 歩くときの小さな跳ねの高さ（マス単位）
+
+		// エフェクト（発生するマスを中心とする 3x3 マスの大きさで描く）
+		const EFFECT_FRAME_MS = 33.3; // 1 コマの表示時間
+		const EFFECT_DEFS = {
+			fireVanish: {dir: "fire_vanish", name: "fire_vanish", count: 9},       // 炎の消滅
+			iceVanish: {dir: "ice_effects_left", name: "ice_vanish", count: 9},    // x ボタンによる氷の回収
+			iceCreate: {dir: "ice_effects_left", name: "ice_create", count: 9},    // x ボタンによる氷の生成
+			iceMelt: {dir: "ice_melt", name: "ice_melt", count: 5},                // 氷の消滅
+		};
+
+		// 最初にテキストボックスに入れておくレベル
+		const SAMPLE_LEVEL =
+			`........
+...M....
+S.XXX...
+X..M....
+..XXX...
+X.......
+XXXXX...
+XXXXX...
+*#......
+MM..MMMM
+MMFFMMMM
+XXXXXXXX
+........`;
+
+		// 画像が読み込めなかったときの代わりの色
+		const FALLBACK_COLORS = {
+			"S": "#ffec27", "s": "#ffec27", "*": "#ff4d00", "#": "#a8e6ff",
+			"<": "#a8e6ff", ">": "#a8e6ff", "=": "#a8e6ff", "M": "#8a8a99",
+			"F": "#ff8800", "U": "#7a4a2a", "X": "#5f574f", "C": "#2a4ad0",
+			"J": "#2a9a5a", "G": "#c8a020", "x": "#77706a", "Z": "#4f4840",
+			"d": "#6f5f50", "b": "#6f5f50", "-": "#5f574f", "T": "#5f574f",
+		};
+
+		// ===================== 画像の読み込み =====================
+
+		function loadImage(file) {
+			const entry = {img: new Image(), ok: false};
+			entry.img.onload = () => {entry.ok = true;};
+			entry.img.src = IMAGE_DIR + file;
+			return entry;
+		}
+
+		const backgroundImage = loadImage(BACKGROUND_FILE);
+		const tileImages = {};
+		for (const ch in TILE_FILES) tileImages[ch] = loadImage(TILE_FILES[ch]);
+		const linkImages = {};
+		for (const kind in LINK_FILES) linkImages[kind] = loadImage(LINK_FILES[kind]);
+		const fireImages = [];
+		for (let i = 1; i <= FIRE_FRAME_COUNT; i++) fireImages.push(loadImage(`fire/fire_${i}.png`));
+		const jarLitDark = loadImage(JAR_LIT_DARK_FILE);
+		const jarLitBright = loadImage(JAR_LIT_BRIGHT_FILE);
+		const effectImages = {};
+		for (const type in EFFECT_DEFS) {
+			const def = EFFECT_DEFS[type];
+			effectImages[type] = [];
+			for (let i = 1; i <= def.count; i++) {
+				effectImages[type].push(loadImage(`${def.dir}/${def.name}_${i}.png`));
+			}
+		}
+
+		// エフェクトの情報（when: "start" = その動きの開始時, "end" = 動き終わった時）
+		// flip: 左右反転するか
+		function effect(type, x, y, when, flip = false) {
+			return {type, x, y, when, flip};
+		}
+
+		// ===================== ゲームのルール（snowmelt.lua の移植） =====================
+
+		const ICE = new Set(["#", "<", "=", ">"]);
+		const STATIC = new Set(["X", "C", "J", "G", "x", "Z", "d", "b", "-", "T", "F", "U"]);
+		// 元コードでタイル番号 7〜17（氷のくっつき表示を重ねるタイル）
+		const LINK_TARGETS = new Set(["M", "F", "U", "X", "C", "J", "G", "x", "Z", "d", "b"]);
+
+		let mapW = 0;
+		let mapH = 0;
+		let levelState = "";
+		let moves = "";        // "<", ">", "x"
+		let moveCount = 0;     // 移動・ザップ・押した回数（向きの変更は数えない）
+		let gameOver = false;
+		let solved = false;
+		let deathCause = "";   // "fall", "fire", "jar"
+		let history = [];      // アンドゥ用
+		let inAnimation = false;
+		let animSteps = [];    // 盤面と盤面のあいだの動き（A → B）
+		let animIndex = 0;
+		let animTimer = 0;     // 今の動きの経過フレーム数
+		let activeEffects = []; // 再生中のエフェクト
+		let postAnimWait = 0;   // アニメーションが終わってから、あと何フレーム待つか
+		let zapWait = 0;        // zap してから、あと何フレーム待つか
+
+		// 次の操作をまだ受け付けない状態か
+		function isBusy() {
+			return inAnimation || postAnimWait > 0 || zapWait > 0;
+		}
+
+		// 待ち時間を 1 フレーム進める（60fps で毎フレーム呼ぶ）
+		function updateWaits() {
+			if (zapWait > 0) zapWait--;
+			if (!inAnimation && postAnimWait > 0) postAnimWait--;
+		}
+
+		function hasL(c) {return c === ">" || c === "=";}
+		function hasR(c) {return c === "<" || c === "=";}
+		function iceChar(l, r) {
+			if (l && r) return "=";
+			if (l) return ">";
+			if (r) return "<";
+			return "#";
+		}
+		function isPlayer(c) {return c === "S" || c === "s";}
+
+		// 新しい氷が、左隣の c にくっつけるか
+		function sticksToLeftNeighbor(c) {
+			if (ICE.has(c) || c === "M") return true;
+			return STATIC.has(c) && c !== "-" && c !== "T" && c !== "b";
+		}
+		// 新しい氷が、右隣の c にくっつけるか
+		function sticksToRightNeighbor(c) {
+			if (ICE.has(c) || c === "M") return true;
+			return STATIC.has(c) && c !== "-" && c !== "T" && c !== "d";
+		}
+
+		function stateToGrid(str) {
+			const lines = str.split("\n");
+			const g = [];
+			for (let y = 0; y < mapH; y++) {
+				const line = lines[y] || "";
+				const row = [];
+				for (let x = 0; x < mapW; x++) {
+					const c = line.charAt(x);
+					row.push(c === "" ? "." : c);
+				}
+				g.push(row);
+			}
+			return g;
+		}
+
+		function gridToState(g) {
+			return g.map(row => row.join("")).join("\n") + "\n";
+		}
+
+		// プレイヤーの位置と向き（いなければ null）
+		function findPlayer(g) {
+			for (let y = 0; y < mapH; y++) {
+				for (let x = 0; x < mapW; x++) {
+					if (g[y][x] === "S") return {x, y, face: 1};
+					if (g[y][x] === "s") return {x, y, face: -1};
+				}
+			}
+			return null;
+		}
+
+		function kill(cause) {
+			if (!gameOver) {
+				gameOver = true;
+				deathCause = cause;
+			}
+		}
+
+		// 相手がいなくなったくっつきを外す
+		function repairLinks(g) {
+			let changed = true;
+			while (changed) {
+				changed = false;
+				for (let y = 0; y < mapH; y++) {
+					for (let x = 0; x < mapW; x++) {
+						const c = g[y][x];
+						if (!ICE.has(c)) continue;
+						let l = hasL(c);
+						let r = hasR(c);
+						if (l) {
+							const n = x > 0 ? g[y][x - 1] : ".";
+							l = ICE.has(n) ? hasR(n) : (n === "M" || STATIC.has(n));
+						}
+						if (r) {
+							const n = x < mapW - 1 ? g[y][x + 1] : ".";
+							r = ICE.has(n) ? hasL(n) : (n === "M" || STATIC.has(n));
+						}
+						const nc = iceChar(l, r);
+						if (nc !== c) {
+							g[y][x] = nc;
+							changed = true;
+						}
+					}
+				}
+			}
+		}
+
+		// 上に炎がある未点火の油壺 → 点火
+		function ignite(g) {
+			for (let y = 1; y < mapH; y++) {
+				for (let x = 0; x < mapW; x++) {
+					if (g[y][x] === "U" && g[y - 1][x] === "*") g[y][x] = "F";
+				}
+			}
+		}
+
+		// 氷でくっついている金属ブロックは押せない
+		function isPushable(g, x, y) {
+			const c = g[y][x];
+			if (c === "#") return true;
+			if (c !== "M") return false;
+			if (x > 0 && hasR(g[y][x - 1])) return false;
+			if (x < mapW - 1 && hasL(g[y][x + 1])) return false;
+			return true;
+		}
+
+		// くっついているもの同士をまとめた「ユニット」を作る
+		function buildUnits(g) {
+			const id = [];
+			for (let y = 0; y < mapH; y++) id.push(new Array(mapW).fill(null));
+			const units = [];
+			for (let y = 0; y < mapH; y++) {
+				for (let x = 0; x < mapW; x++) {
+					const c = g[y][x];
+					if (id[y][x] !== null) continue;
+					if (!(ICE.has(c) || c === "M" || c === "*" || isPlayer(c))) continue;
+					const unit = {cells: [], anchored: false};
+					units.push(unit);
+					id[y][x] = unit;
+					const stack = [[x, y]];
+					while (stack.length > 0) {
+						const [cx, cy] = stack.pop();
+						const cc = g[cy][cx];
+						unit.cells.push([cx, cy, cc]);
+						for (const side of [-1, 1]) {
+							const nx = cx + side;
+							if (nx < 0 || nx >= mapW) continue;
+							const n = g[cy][nx];
+							let linked = false;
+							if (ICE.has(cc)) {
+								linked = (side === -1 && hasL(cc)) || (side === 1 && hasR(cc));
+							} else if (cc === "M" && ICE.has(n)) {
+								linked = (side === -1 && hasR(n)) || (side === 1 && hasL(n));
+							}
+							if (linked) {
+								if (STATIC.has(n)) {
+									unit.anchored = true;
+								} else if ((ICE.has(n) || n === "M") && id[cy][nx] === null) {
+									id[cy][nx] = unit;
+									stack.push([nx, cy]);
+								}
+							}
+						}
+					}
+				}
+			}
+			return {units, id};
+		}
+
+		// その tick 開始時の盤面だけで判定する
+		// （落ち始めたものの上に乗っているものは 1 tick 待つので、1 マス間隔で落ちる）
+		function canFall(g, unit, id) {
+			for (const [x, cy, ch] of unit.cells) {
+				const y = cy + 1;
+				if (y >= mapH) continue;
+				const below = g[y][x];
+				if (ch === "*") {
+					// 炎は空きマスにしか落ちない
+					if (below !== ".") return false;
+				} else if (below !== ".") {
+					if (id[y][x] === unit) {
+						// 同じユニット：一緒に動く
+					} else if (below === "*" && (ICE.has(ch) || ch === "M")) {
+						// 氷が炎に落ちる：両方消える／金属が炎に落ちる：炎が消える
+					} else {
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+
+		// 金属は真下が氷の間だけ滑り続ける
+		// 氷ブロックは床がある間滑り続ける（炎は床ではない）
+		function keepsSliding(g, slider) {
+			if (g[slider.y][slider.x] !== slider.ch || slider.y >= mapH - 1) return false;
+			const floor = g[slider.y + 1][slider.x];
+			if (slider.ch === "M") return ICE.has(floor);
+			return floor !== "." && floor !== "*";
+		}
+
+		// 物理を 1 tick ずつ進め、tick ごとにフレームを追加する
+		// 押したブロックが滑っている間は何も落ちず、滑り終わってから重力が働く
+		function settle(g, frames, sliders) {
+			for (let step = 0; step < 1000; step++) {
+				let nMove = 0;
+				const tickMoves = [];  // この tick で動いたもの（描画用）
+				const tickEffects = [];  // この tick で出るエフェクト
+
+				// 溶ける：点火した油壺の真上の氷
+				let melted = false;
+				for (let y = 0; y < mapH - 1; y++) {
+					for (let x = 0; x < mapW; x++) {
+						if (ICE.has(g[y][x]) && g[y + 1][x] === "F") {
+							g[y][x] = ".";
+							tickEffects.push(effect("iceMelt", x, y, "start"));
+							melted = true;
+							nMove++;
+						}
+					}
+				}
+				if (melted) repairLinks(g);
+
+				// 滑り続けられないものを外す
+				const active = sliders.filter(s => keepsSliding(g, s));
+				sliders = [];
+				let sliding = false;
+
+				// 滑る：1 マス進む
+				for (const s of active) {
+					const nx = s.x + s.dx;
+					if (nx < 0 || nx >= mapW) {
+						g[s.y][s.x] = ".";               // 画面の端から落ちる
+						tickMoves.push({fx: s.x, fy: s.y, tx: nx, ty: s.y, ch: s.ch, kind: "slide"});
+						if (ICE.has(s.ch)) tickEffects.push(effect("iceMelt", nx, s.y, "end"));
+						nMove++;
+						sliding = true;
+					} else if (s.ch === "#" && g[s.y][nx] === "*") {
+						g[s.y][nx] = ".";                // 氷＋炎：両方消える
+						g[s.y][s.x] = ".";
+						tickMoves.push({fx: s.x, fy: s.y, tx: nx, ty: s.y, ch: s.ch, kind: "slide"});
+						tickEffects.push(effect("fireVanish", nx, s.y, "end"), effect("iceMelt", nx, s.y, "end"));
+						nMove++;
+						sliding = true;
+					} else {
+						const c = g[s.y][nx];
+						if (c === "." || c === "*") {    // "*"：金属が炎を消す
+							if (c === "*") tickEffects.push(effect("fireVanish", nx, s.y, "end"));
+							g[s.y][nx] = s.ch;
+							g[s.y][s.x] = ".";
+							tickMoves.push({fx: s.x, fy: s.y, tx: nx, ty: s.y, ch: s.ch, kind: "slide"});
+							s.x = nx;
+							sliders.push(s);
+							nMove++;
+							sliding = true;
+						}
+					}
+				}
+
+				if (sliding) {
+					// 滑っている間は重力を飛ばす
+					repairLinks(g);
+					ignite(g);
+					frames.push({state: gridToState(g), moves: tickMoves, effects: tickEffects});
+					continue;
+				}
+
+				// 重力（すべての滑りが終わってから）
+				const {units, id} = buildUnits(g);
+				const falling = new Set();
+				for (const unit of units) {
+					if (!unit.anchored && canFall(g, unit, id)) {
+						falling.add(unit);
+						nMove++;
+					}
+				}
+				if (nMove === 0) return;
+
+				const moving = [];
+				for (const unit of units) {
+					if (!falling.has(unit)) continue;
+					for (const cell of unit.cells) {
+						g[cell[1]][cell[0]] = ".";
+						moving.push(cell);
+					}
+				}
+				for (const [x, cy, ch] of moving) {
+					const y = cy + 1;
+					tickMoves.push({fx: x, fy: cy, tx: x, ty: y, ch, kind: "fall"});
+					if (y >= mapH) {
+						// 盤面の外に落ちる（エフェクトは盤面の外のマスを中心にする）
+						if (isPlayer(ch)) kill("fall");
+						else if (ch === "*") tickEffects.push(effect("fireVanish", x, y, "end"));
+						else if (ICE.has(ch)) tickEffects.push(effect("iceMelt", x, y, "end"));
+					} else if (g[y][x] === "*") {
+						tickEffects.push(effect("fireVanish", x, y, "end"));
+						if (ICE.has(ch)) tickEffects.push(effect("iceMelt", x, y, "end"));
+						g[y][x] = (ch === "M") ? "M" : ".";  // 金属は炎を消す／氷は炎と一緒に消える
+					} else {
+						g[y][x] = ch;
+					}
+				}
+				repairLinks(g);
+				ignite(g);
+				frames.push({state: gridToState(g), moves: tickMoves, effects: tickEffects});
+			}
+		}
+
+		// 何か起きたら acted: true（ブロックを押した場合は slider も返す）
+		// moves：描画用に、何がどこからどこへ動いたか
+		function doWalk(g, px, py, dx) {
+			const tx = px + dx;
+			if (tx < 0 || tx >= mapW) return {acted: false};
+			const pc = g[py][px];
+			const target = g[py][tx];
+			if (target === ".") {
+				g[py][tx] = pc;
+				g[py][px] = ".";
+				return {acted: true, moves: [{fx: px, fy: py, tx, ty: py, ch: pc, kind: "walk"}]};
+			}
+			if (target === "*") return {acted: false};
+			if (isPushable(g, tx, py)) {
+				const bx = tx + dx;
+				const pushMoves = [{fx: tx, fy: py, tx: bx, ty: py, ch: target, kind: "slide"}];
+				if (bx < 0 || bx >= mapW) {
+					g[py][tx] = ".";                   // 端から押し出す
+					const effects = ICE.has(target) ? [effect("iceMelt", bx, py, "end")] : [];
+					return {acted: true, moves: pushMoves, effects};
+				}
+				const beyond = g[py][bx];
+				if (beyond === "." || beyond === "*") {
+					g[py][tx] = ".";
+					if (target === "#" && beyond === "*") {
+						g[py][bx] = ".";                 // 氷＋炎：両方消える
+						const effects = [effect("fireVanish", bx, py, "end"), effect("iceMelt", bx, py, "end")];
+						return {acted: true, moves: pushMoves, effects};
+					}
+					g[py][bx] = target;                // （金属は炎を消す）
+					const effects = beyond === "*" ? [effect("fireVanish", bx, py, "end")] : [];
+					return {acted: true, moves: pushMoves, effects, slider: {x: bx, y: py, dx, ch: target}};
+				}
+			}
+			// 1 段よじ登る
+			if (py > 0 && g[py - 1][px] === "." && g[py - 1][tx] === ".") {
+				g[py - 1][tx] = pc;
+				g[py][px] = ".";
+				return {acted: true, moves: [{fx: px, fy: py, tx, ty: py - 1, ch: pc, kind: "climb"}]};
+			}
+			return {acted: false};
+		}
+
+		// 盤面が変わったら acted: true。effects は盤面が変わらなくても再生する
+		// （右向きはそのまま、左向きは左右反転）
+		function doZap(g, px, py, dx) {
+			const tx = px + dx;
+			const ty = py + 1;
+			// 画面の外：何もせず、エフェクトも出さない
+			if (tx < 0 || tx >= mapW || ty >= mapH) return {acted: false, effects: []};
+			const flip = dx === -1;
+			const target = g[ty][tx];
+			if (ICE.has(target)) {
+				g[ty][tx] = ".";
+				return {acted: true, effects: [effect("iceVanish", tx, ty, "start", flip)]};
+			}
+			const effects = [effect("iceCreate", tx, ty, "start", flip)];
+			// 壁の中などには作れない（エフェクトだけ出す）
+			if (target !== ".") return {acted: false, effects};
+			// 真下に点火した油壺があるときも作れない（エフェクトだけ出す）
+			if (ty + 1 < mapH && g[ty + 1][tx] === "F") return {acted: false, effects};
+			const ln = tx > 0 ? g[ty][tx - 1] : ".";
+			const rn = tx < mapW - 1 ? g[ty][tx + 1] : ".";
+			const l = sticksToLeftNeighbor(ln);
+			const r = sticksToRightNeighbor(rn);
+			g[ty][tx] = iceChar(l, r);
+			if (l && ICE.has(ln)) g[ty][tx - 1] = iceChar(hasL(ln), true);
+			if (r && ICE.has(rn)) g[ty][tx + 1] = iceChar(true, hasR(rn));
+			return {acted: true, effects};
+		}
+
+		// 盤面 A → B の動き 1 つ分の情報を作る
+		function makeStep(stateA, frame) {
+			const A = stateToGrid(stateA);
+			const B = stateToGrid(frame.state);
+			const moves = frame.moves || [];
+			const src = new Set(moves.map(m => m.fx + "," + m.fy));
+			const dst = new Set(moves.map(m => m.tx + "," + m.ty));
+			// 現れるもの・消えるものは即座に切り替える（フェードしない）
+			let dur = frame.turn ? TURN_FRAMES : 0;
+			for (const m of moves) dur = Math.max(dur, MOVE_FRAMES[m.kind]);
+			const effects = frame.effects || [];
+			const startEffects = effects.filter(e => e.when === "start");
+			const endEffects = effects.filter(e => e.when === "end");
+			return {A, B, moves, src, dst, dur, startEffects, endEffects};
+		}
+
+		function spawnEffects(list) {
+			const now = performance.now();
+			for (const e of list) activeEffects.push({...e, start: now});
+		}
+
+		// frames: [{state, moves, turn}, ...]（最初は手を打った直後の盤面）
+		function startAnimation(prevState, frames) {
+			animSteps = [];
+			let prev = prevState;
+			for (const fr of frames) {
+				animSteps.push(makeStep(prev, fr));
+				prev = fr.state;
+			}
+			levelState = prev;   // ゲームの状態は最終盤面まで進めておく
+			animIndex = 0;
+			animTimer = 0;
+			inAnimation = true;
+			if (animSteps.length > 0) spawnEffects(animSteps[0].startEffects);
+			skipFinishedSteps();
+		}
+
+		function skipFinishedSteps() {
+			while (animIndex < animSteps.length && animTimer >= animSteps[animIndex].dur) {
+				animTimer -= animSteps[animIndex].dur;
+				spawnEffects(animSteps[animIndex].endEffects);   // 動き終わったときのエフェクト
+				animIndex++;
+				if (animIndex < animSteps.length) spawnEffects(animSteps[animIndex].startEffects);
+			}
+			if (animIndex >= animSteps.length) {
+				inAnimation = false;
+				animSteps = [];
+				animIndex = 0;
+				animTimer = 0;
+			}
+		}
+
+		// 60fps で毎フレーム呼ぶ
+		function updateAnimation() {
+			if (!inAnimation) return;
+			animTimer++;
+			skipFinishedSteps();
+		}
+
+		// dir: "<", ">", "x"
+		function tryMove(dir) {
+			if (gameOver || solved || isBusy()) return;
+			const g = stateToGrid(levelState);
+			const player = findPlayer(g);
+			if (player === null) return;
+			let acted = false;
+			let isTurn = false;
+			let slider = null;
+			let firstMoves = [];
+			let firstEffects = [];
+
+			if (dir === "<" || dir === ">") {
+				const dx = (dir === "<") ? -1 : 1;
+				if (dx !== player.face) {
+					g[player.y][player.x] = (dx === 1) ? "S" : "s";
+					acted = true;
+					isTurn = true;
+				} else {
+					const result = doWalk(g, player.x, player.y, dx);
+					acted = result.acted;
+					firstMoves = result.moves || [];
+					firstEffects = result.effects || [];
+					slider = result.slider || null;
+					// （STOP_AFTER_PUSH のとき）ブロックを押したら、押し直すまで連続移動しない
+					if (STOP_AFTER_PUSH && firstMoves.some(m => m.kind === "slide")) holdBlocked = true;
+				}
+			} else if (dir === "x") {
+				const result = doZap(g, player.x, player.y, player.face);
+				acted = result.acted;
+				firstEffects = result.effects;
+				// zap した瞬間から一定時間は次の操作を受け付けない（エフェクトが出たときのみ）
+				if (firstEffects.length > 0) zapWait = ZAP_WAIT_FRAMES;
+				// 氷を作れなかったとき：盤面も手数も変えず、エフェクトだけ再生する
+				if (!acted) spawnEffects(firstEffects);
+			}
+			if (!acted) return;  // 何も起きなければ記録しない
+
+			history.push({levelState, moves, moveCount});
+			moves += dir;
+			const frames = [];
+			if (isTurn) {
+				frames.push({state: gridToState(g), moves: [], turn: true});
+			} else {
+				moveCount++;
+				repairLinks(g);
+				ignite(g);
+				frames.push({state: gridToState(g), moves: firstMoves, effects: firstEffects});
+				settle(g, frames, slider ? [slider] : []);
+				const after = findPlayer(g);
+				if (after !== null && after.y < mapH - 1) {
+					const below = g[after.y + 1][after.x];
+					if (below === "*") kill("fire");
+					else if (below === "F") kill("jar");
+				}
+			}
+			if (!gameOver && !frames[frames.length - 1].state.includes("*")) {
+				solved = true;
+			}
+			// プレイヤーだけが動いたのでなければ、動き終わってから少し待つ
+			const playerOnly = dir !== "x" && frames.every(fr =>
+				(fr.moves || []).every(m => isPlayer(m.ch)) && (fr.effects || []).length === 0);
+			postAnimWait = playerOnly ? 0 : ACTION_WAIT_FRAMES;
+			startAnimation(levelState, frames);
+		}
+
+		// 1 手戻す（ゲームオーバー後やアニメーション中でも可）
+		function undo() {
+			if (history.length === 0) return;
+			const snap = history.pop();
+			levelState = snap.levelState;
+			moves = snap.moves;
+			moveCount = snap.moveCount;
+			gameOver = false;
+			solved = false;
+			deathCause = "";
+			inAnimation = false;
+			animSteps = [];
+			animIndex = 0;
+			animTimer = 0;
+			activeEffects = [];
+			postAnimWait = 0;
+			zapWait = 0;
+		}
+
+		function loadLevel(text) {
+			const lines = text.replace(/\r/g, "").split("\n").map(line => line.trimEnd());
+			while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+			if (lines.length === 0) return;
+
+			history = [];
+			moves = "";
+			moveCount = 0;
+			gameOver = false;
+			solved = false;
+			deathCause = "";
+			inAnimation = false;
+			animSteps = [];
+			animIndex = 0;
+			animTimer = 0;
+			activeEffects = [];
+			postAnimWait = 0;
+			zapWait = 0;
+			mapH = lines.length;
+			mapW = Math.max(...lines.map(line => line.length));
+			// 短い行を "." で埋めて正規化
+			levelState = gridToState(stateToGrid(lines.join("\n")));
+		}
+
+		// ===================== 画面のレイアウト =====================
+
+		const screenDiv = document.getElementById("screen");
+		const canvas = document.getElementById("board");
+		const ctx = canvas.getContext("2d");
+		const panel = document.getElementById("panel");
+		const levelText = document.getElementById("levelText");
+		const movesText = document.getElementById("movesText");
+
+		function layout() {
+			const winW = window.innerWidth;
+			const winH = window.innerHeight;
+			let rectW, rectH;
+			if (winW / winH > RATIO_W / RATIO_H) {
+				// ウィンドウの方が横長 → 高さに合わせる
+				rectH = winH;
+				rectW = Math.floor(winH * RATIO_W / RATIO_H);
+			} else {
+				// ウィンドウの方が縦長 → 幅に合わせる
+				rectW = winW;
+				rectH = Math.floor(winW * RATIO_H / RATIO_W);
+			}
+			screenDiv.style.width = rectW + "px";
+			screenDiv.style.height = rectH + "px";
+			screenDiv.style.left = Math.floor((winW - rectW) / 2) + "px";
+			screenDiv.style.top = Math.floor((winH - rectH) / 2) + "px";
+			screenDiv.style.setProperty("--fs", (rectW * 0.04) + "px");
+
+			// 高解像度画面でもくっきり描くため、実際のピクセル数でキャンバスを作る
+			const dpr = window.devicePixelRatio || 1;
+			canvas.style.width = rectW + "px";
+			canvas.style.height = rectH + "px";
+			canvas.width = Math.round(rectW * dpr);
+			canvas.height = Math.round(rectH * dpr);
+		}
+
+		// ===================== 描画 =====================
+
+		// 氷のくっつき具合（1: 左右, 2: 左, 3: 右, 0: なし）
+		function linkKind(g, x, y) {
+			const left = x > 0 ? g[y][x - 1] : ".";
+			const right = x < mapW - 1 ? g[y][x + 1] : ".";
+			const flagL = (left === "<" || left === "=");
+			const flagR = (right === ">" || right === "=");
+			if (flagL && flagR) return 1;
+			if (flagL) return 2;
+			if (flagR) return 3;
+			return 0;
+		}
+
+		function drawImageFlipped(img, px, py, size, flip) {
+			if (!flip) {
+				ctx.drawImage(img, px, py, size, size);
+				return;
+			}
+			ctx.save();
+			ctx.translate(px + size, py);
+			ctx.scale(-1, 1);
+			ctx.drawImage(img, 0, 0, size, size);
+			ctx.restore();
+		}
+
+		function drawTile(ch, px, py, size, flip) {
+			const entry = tileImages[ch];
+			if (entry && entry.ok) {
+				drawImageFlipped(entry.img, px, py, size, flip);
+				return;
+			}
+			// 画像がない場合の代わりの表示
+			ctx.fillStyle = FALLBACK_COLORS[ch] || "#ff00ff";
+			ctx.fillRect(px, py, size, size);
+			ctx.fillStyle = "#000";
+			ctx.font = `bold ${Math.floor(size * 0.6)}px monospace`;
+			ctx.textAlign = "center";
+			ctx.textBaseline = "middle";
+			ctx.fillText(ch, px + size / 2, py + size / 2);
+		}
+
+		// 炎：1, 2, ..., 13, 12, ..., 2, 1, 2, ... の順に 33.3ms ごとに切り替える
+		function drawFire(px, py, size) {
+			const cycle = 2 * (FIRE_FRAME_COUNT - 1);   // 24 コマで 1 周
+			const step = Math.floor(performance.now() / FIRE_FRAME_MS) % cycle;
+			const index = step < FIRE_FRAME_COUNT ? step : cycle - step;  // 0〜12
+			const entry = fireImages[index];
+			if (entry.ok) {
+				ctx.drawImage(entry.img, px, py, size, size);
+			} else {
+				drawTile("*", px, py, size, false);
+			}
+		}
+
+		// 点火済み油壺：暗い画像の上に、明るい画像を周期的な透明度で重ねる
+		function drawLitJar(px, py, size) {
+			if (!jarLitDark.ok || !jarLitBright.ok) {
+				drawTile("F", px, py, size, false);
+				return;
+			}
+			const t = performance.now() / 1000;
+			const a = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / JAR_LIT_PERIOD);
+			ctx.drawImage(jarLitDark.img, px, py, size, size);
+			ctx.globalAlpha = a;
+			ctx.drawImage(jarLitBright.img, px, py, size, size);
+			ctx.globalAlpha = 1;
+		}
+
+		function drawLink(kind, px, py, size) {
+			// 左右両方：左用と右用の画像を重ねる
+			if (kind === 1) {
+				drawLink(2, px, py, size);
+				drawLink(3, px, py, size);
+				return;
+			}
+			const entry = linkImages[kind];
+			if (entry && entry.ok) {
+				ctx.drawImage(entry.img, px, py, size, size);
+				return;
+			}
+			// 画像がない場合：くっついている側に白い線
+			ctx.fillStyle = "#ffffff";
+			const thick = Math.max(1, Math.floor(size / 8));
+			if (kind === 1 || kind === 2) ctx.fillRect(px, py, thick, size);
+			if (kind === 1 || kind === 3) ctx.fillRect(px + size - thick, py, thick, size);
+		}
+
+		// マス (x, y) にあるものを (px, py) に描く（氷のくっつき表示も重ねる）
+		function drawCell(g, x, y, px, py, size) {
+			const ch = g[y][x];
+			if (ch === ".") return;
+			if (ch === "*") drawFire(px, py, size);
+			else if (ch === "F") drawLitJar(px, py, size);
+			else drawTile(ch, px, py, size, false);
+			if (LINK_TARGETS.has(ch)) {
+				const kind = linkKind(g, x, y);
+				if (kind > 0) drawLink(kind, px, py, size);
+			}
+		}
+
+		// 動いているものの位置（マス単位、小数）
+		function moverPosition(m, t) {
+			const p = Math.min(1, t / MOVE_FRAMES[m.kind]);
+			let x = m.fx + (m.tx - m.fx) * p;
+			let y = m.fy + (m.ty - m.fy) * p;
+			if (m.kind === "walk") {
+				y -= WALK_HOP * Math.sin(Math.PI * p);      // 小さく跳ねながら歩く
+			} else if (m.kind === "climb") {
+				const rise = Math.min(1, t / CLIMB_RISE_FRAMES);
+				y = m.fy + (m.ty - m.fy) * rise;            // 先に上がり、横はゆっくり進む
+			}
+			return {x, y};
+		}
+
+		// アニメーション中の盤面：A（動く前）から B（動いた後）へ
+		function drawAnimatedBoard(originX, originY, tile, boardW, boardH) {
+			const step = animSteps[animIndex];
+			const {A, B, moves, src, dst} = step;
+			// 60fps の刻みの間も滑らかになるよう、端数の時間も足す
+			const t = animTimer + Math.min(1, accumulated / FRAME_MS);
+
+			for (let y = 0; y < mapH; y++) {
+				for (let x = 0; x < mapW; x++) {
+					const key = x + "," + y;
+					const px = originX + x * tile;
+					const py = originY + y * tile;
+					// 動いてきたものにぶつかって消える炎：動き終わるまでそのまま描く
+					const a = A[y][x];
+					if (a === "*" && !src.has(key) && dst.has(key)) {
+						drawCell(A, x, y, px, py, tile);
+					}
+					// 動かないもの（現れる・消えるものは即座に切り替わる）
+					if (B[y][x] !== "." && !dst.has(key)) {
+						drawCell(B, x, y, px, py, tile);
+					}
+				}
+			}
+
+			// 動いているもの（盤面の外にはみ出した部分は描かない）
+			ctx.save();
+			ctx.beginPath();
+			ctx.rect(originX, originY, boardW, boardH);
+			ctx.clip();
+			for (const m of moves) {
+				const pos = moverPosition(m, t);
+				const px = Math.round(originX + pos.x * tile);
+				const py = Math.round(originY + pos.y * tile);
+				const inside = m.tx >= 0 && m.tx < mapW && m.ty >= 0 && m.ty < mapH;
+				const b = inside ? B[m.ty][m.tx] : ".";
+				if (inside && b !== "." && b !== "*") {
+					// 到着先の見た目（氷のくっつき具合など）で描く
+					drawCell(B, m.tx, m.ty, px, py, tile);
+				} else {
+					// 炎に落ちて消える氷、盤面の外へ出ていくものなど
+					const g1 = [[m.ch]];
+					drawCell(g1, 0, 0, px, py, tile);
+				}
+			}
+			ctx.restore();
+		}
+
+		// エフェクト：発生したマスを中心に 3x3 マスの大きさで、33.3ms ごとにコマ送り
+		function drawEffects(originX, originY, tile) {
+			const now = performance.now();
+			activeEffects = activeEffects.filter(e =>
+				now - e.start < EFFECT_DEFS[e.type].count * EFFECT_FRAME_MS);
+			for (const e of activeEffects) {
+				const index = Math.max(0, Math.floor((now - e.start) / EFFECT_FRAME_MS));
+				const entry = effectImages[e.type][index];
+				if (!entry || !entry.ok) continue;
+				const px = originX + (e.x - 1) * tile;
+				const py = originY + (e.y - 1) * tile;
+				drawImageFlipped(entry.img, px, py, tile * 3, e.flip);
+			}
+		}
+
+		function draw() {
+			const canvasW = canvas.width;
+			const canvasH = canvas.height;
+			ctx.imageSmoothingEnabled = !PIXEL_ART;
+
+			// 背景
+			if (backgroundImage.ok) {
+				ctx.drawImage(backgroundImage.img, 0, 0, canvasW, canvasH);
+			} else {
+				ctx.fillStyle = "#1d2b53";
+				ctx.fillRect(0, 0, canvasW, canvasH);
+			}
+
+			if (mapW > 0 && mapH > 0) {
+				// 横幅ぎりぎりに収まる最大の 1 マスのサイズ（縦は見切れてもよい）
+				const tile = Math.max(1, Math.floor(canvasW / mapW));
+				const boardW = tile * mapW;
+				const boardH = tile * mapH;
+				const originX = Math.floor((canvasW - boardW) / 2);
+				const originY = Math.floor((canvasH - boardH) / 2);
+				if (inAnimation) {
+					drawAnimatedBoard(originX, originY, tile, boardW, boardH);
+				} else {
+					const g = stateToGrid(levelState);
+					for (let y = 0; y < mapH; y++) {
+						for (let x = 0; x < mapW; x++) {
+							drawCell(g, x, y, originX + x * tile, originY + y * tile, tile);
+						}
+					}
+				}
+				drawEffects(originX, originY, tile);
+			}
+
+			// クリア・ゲームオーバーの表示
+			let message = "";
+			let color = "";
+			if (solved && !inAnimation) {
+				message = "Level solved!";
+				color = "#00e436";
+			} else if (gameOver && !inAnimation) {
+				message = `Game over (${deathCause}) - press R`;
+				color = "#ff004d";
+			}
+			if (message !== "") {
+				const fontPx = Math.floor(canvasW * 0.05);
+				const pad = Math.floor(fontPx * 0.4);
+				ctx.font = `bold ${fontPx}px sans-serif`;
+				ctx.textAlign = "left";
+				ctx.textBaseline = "bottom";
+				const textW = ctx.measureText(message).width;
+				ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+				ctx.fillRect(0, canvasH - fontPx - pad * 2, textW + pad * 2, fontPx + pad * 2);
+				ctx.fillStyle = color;
+				ctx.fillText(message, pad, canvasH - pad);
+			}
+		}
+
+		// ===================== パネル =====================
+
+		function updateMovesText() {
+			const text = `moves: ${moveCount}\n${moves}`;
+			if (movesText.value !== text) movesText.value = text;
+		}
+
+		function togglePanel() {
+			panel.classList.toggle("show");
+		}
+
+		// ===================== 入力 =====================
+
+		const KEY_DIRS = {"ArrowLeft": "<", "ArrowRight": ">", "x": "x", "X": "x"};
+		let heldDir = null;    // 押し続けているボタン（"<", ">", "x"）
+		let queuedDir = null;  // アニメーション中に押されたキー
+		let holdBlocked = false; // true の間は押し続けによる連続移動をしない（ブロックを押した後）
+
+		// 押し続けているボタン（キーボードと指をまとめて管理） {id, dir}
+		// 最後に押したものが優先。離したら、まだ押しているものに戻る
+		const holds = [];
+		function addHold(id, dir) {
+			removeHold(id);
+			holds.push({id, dir});
+			heldDir = dir;
+		}
+		function removeHold(id) {
+			const i = holds.findIndex(h => h.id === id);
+			if (i < 0) return;
+			holds.splice(i, 1);
+			heldDir = holds.length > 0 ? holds[holds.length - 1].dir : null;
+		}
+
+		// 動けるようになったら、予約されたキー → 押し続けているキーの順に動かす
+		function handleHeldKeys() {
+			if (isBusy()) return;
+			if (document.activeElement === levelText) {
+				holds.length = 0;
+				heldDir = null;
+				queuedDir = null;
+				return;
+			}
+			if (queuedDir !== null) {
+				const dir = queuedDir;
+				queuedDir = null;
+				tryMove(dir);
+			} else if (heldDir !== null && !holdBlocked) {
+				tryMove(heldDir);
+			}
+			updateMovesText();
+		}
+
+		window.addEventListener("keyup", (e) => {
+			if (KEY_DIRS[e.key]) removeHold("key" + KEY_DIRS[e.key]);
+		});
+		window.addEventListener("blur", () => {
+			holds.length = 0;
+			heldDir = null;
+			queuedDir = null;
+		});
+
+		// 移動・zap のボタンが押されたとき（キーボードとタッチで共通）
+		// 押し続けると、動けるようになるたびに繰り返す（zap も同様）
+		function pressDir(holdId, dir) {
+			holdBlocked = false;   // 新しく押されたら連続移動を再開できる
+			addHold(holdId, dir);
+			if (isBusy()) queuedDir = dir;  // 動いている最中・待ち時間中に押されたら、動けるようになってすぐ動く
+			else tryMove(dir);
+			updateMovesText();
+		}
+
+		function resetLevel() {
+			queuedDir = null;
+			loadLevel(levelText.value);
+			updateMovesText();
+		}
+
+		function undoMove() {
+			queuedDir = null;
+			undo();
+			updateMovesText();
+		}
+
+		// ===================== タッチ操作 =====================
+		// 画面を上下に分け、それぞれを横に 3 等分する
+		//   上：メニュー ／ アンドゥ ／ リセット
+		//   下：左に移動 ／ zap ／ 右に移動（押し続けると繰り返す）
+		const TOUCH_SPLIT = 0.5;   // 上側の領域の高さ（画面の高さに対する割合）
+
+		canvas.addEventListener("pointerdown", (e) => {
+			if (e.pointerType === "mouse" && e.button !== 0) return;
+			e.preventDefault();
+			if (document.activeElement === levelText) levelText.blur();
+			const rect = canvas.getBoundingClientRect();
+			const fx = (e.clientX - rect.left) / rect.width;
+			const fy = (e.clientY - rect.top) / rect.height;
+			const col = Math.min(2, Math.max(0, Math.floor(fx * 3)));  // 0: 左, 1: 真ん中, 2: 右
+			if (fy < TOUCH_SPLIT) {
+				if (col === 0) togglePanel();
+				else if (col === 1) undoMove();
+				else resetLevel();
+			} else {
+				const dir = ["<", "x", ">"][col];
+				try {canvas.setPointerCapture(e.pointerId);} catch (err) {}
+				pressDir("touch" + e.pointerId, dir);
+			}
+		});
+
+		// 指を離したら、まだ押している指があればその方向、なければ止まる
+		function releasePointer(e) {
+			removeHold("touch" + e.pointerId);
+		}
+		canvas.addEventListener("pointerup", releasePointer);
+		canvas.addEventListener("pointercancel", releasePointer);
+		canvas.addEventListener("lostpointercapture", releasePointer);
+		canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+		// パネルのボタン
+		document.getElementById("loadButton").addEventListener("click", () => {
+			levelText.blur();
+			resetLevel();
+			panel.classList.remove("show");
+		});
+		document.getElementById("closeButton").addEventListener("click", () => {
+			levelText.blur();
+			panel.classList.remove("show");
+		});
+
+		window.addEventListener("keydown", (e) => {
+			// レベル入力欄に入力中はゲームのキーを無効にする（Esc で抜ける）
+			if (document.activeElement === levelText) {
+				if (e.key === "Escape") {
+					levelText.blur();
+					e.preventDefault();
+				}
+				return;
+			}
+			if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+			switch (e.key) {
+				case "ArrowLeft": case "ArrowRight": case "x": case "X": {
+					// 長押しの繰り返しはブラウザに任せず、handleHeldKeys で行う
+					if (!e.repeat) pressDir("key" + KEY_DIRS[e.key], KEY_DIRS[e.key]);
+					break;
+				}
+				case "y": case "Y": undoMove(); break;
+				case "r": case "R":
+					if (!e.repeat) resetLevel();
+					break;
+				case "m": case "M":
+					if (!e.repeat) togglePanel();
+					break;
+				default:
+					return;
+			}
+			e.preventDefault();
+			updateMovesText();
+		});
+
+		// ===================== メインループ =====================
+
+		let lastTime = performance.now();
+		let accumulated = 0;
+
+		function frame(now) {
+			accumulated += Math.min(now - lastTime, 250);
+			lastTime = now;
+			while (accumulated >= FRAME_MS) {
+				updateAnimation();
+				updateWaits();
+				handleHeldKeys();  // 動きが終わったその瞬間に次の動きを始める
+				accumulated -= FRAME_MS;
+			}
+			draw();
+			requestAnimationFrame(frame);
+		}
+
+		// ===================== 開始 =====================
+
+		levelText.value = SAMPLE_LEVEL;
+		loadLevel(SAMPLE_LEVEL);
+		updateMovesText();
+		layout();
+		window.addEventListener("resize", layout);
+		requestAnimationFrame(frame);
+	</script>
+</body>
+
+</html>
